@@ -1,0 +1,8 @@
+node_modules/
+*.log
+.env
+.env.*
+.DS_Store
+
+# Local scratchbook data (LanceDB index + journal) — fully rebuildable from source.
+.scratchbook/

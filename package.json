@@ -1,0 +1,49 @@
+{
+  "name": "scratchbook-mcp",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A codebase-memory MCP server for AI coding agents: hybrid (semantic + BM25) code search, a structural outline, a work journal, and gaze-and-think deep reasoning — over a local LanceDB.",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "claude-code",
+    "lancedb",
+    "embeddings",
+    "semantic-search",
+    "bm25",
+    "hybrid-search",
+    "code-search",
+    "ollama",
+    "bge-m3",
+    "ai-agent"
+  ],
+  "license": "Apache-2.0",
+  "author": "Jinyao Lin",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jinyaolin/scratchbook.git"
+  },
+  "homepage": "https://github.com/jinyaolin/scratchbook#readme",
+  "bugs": {
+    "url": "https://github.com/jinyaolin/scratchbook/issues"
+  },
+  "bin": {
+    "scratchbook-mcp": "src/server.mjs"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "index": "node src/cli.mjs index",
+    "search": "node src/cli.mjs search",
+    "status": "node src/cli.mjs status"
+  },
+  "dependencies": {
+    "@lancedb/lancedb": "^0.24.0",
+    "@modelcontextprotocol/sdk": "^1.22.0",
+    "apache-arrow": "^18.1.0",
+    "ignore": "^7.0.5",
+    "zod": "^3.25.76"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
