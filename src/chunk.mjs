@@ -55,7 +55,7 @@ const ANCHORS = [
   /^\s*(?:@\w+\s*)*(?:public|private|protected|internal|static|final|override|virtual|async|\s)*(?:[A-Za-z_][A-Za-z0-9_<>\[\].]*\s+)+([A-Za-z0-9_]+)\s*\([^;{]*\)\s*(?:throws [^{]+)?\{/,
 ];
 
-function anchorName(line) {
+export function anchorName(line) {
   if (line.length > 400) return null; // avoid catastrophic regex on minified lines
   for (const re of ANCHORS) {
     const m = re.exec(line);

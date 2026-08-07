@@ -31,6 +31,7 @@ import {
   sqlStr,
 } from "./store.mjs";
 import { addNote, readBoard, readSession, readArtifact, launchGaze } from "./gaze.mjs";
+import { findRefs, findEvents } from "./refs.mjs";
 
 function resolveProject(input) {
   if (input === "global") return "global";
@@ -167,6 +168,123 @@ server.registerTool(
       return textResult(out.join("\n"));
     } catch (e) {
       return errResult(`search failed: ${e.message || e}`);
+    }
+  },
+);
+
+server.registerTool(
+  "scratchbook_refs",
+  {
+    title: "Exact reference lookup",
+    description:
+      "Exhaustive, exact-token reference lookup for one identifier across a codebase's indexed code — " +
+      "grep-shaped, not ranked: EVERY definition and reference line, definitions separated out, references " +
+      "grouped by file with line numbers. Use it for 'who uses / who calls X' before changing X, or to trace a " +
+      "string event name. Complements scratchbook_search: that finds code by MEANING, this enumerates an exact " +
+      "name (case-sensitive). Works where no shell/grep is available. The project must be indexed first (results " +
+      "reflect the index, not unsaved edits).",
+    inputSchema: {
+      symbol: z.string().describe("The exact identifier or string to enumerate, e.g. 'broadcastAll' or 'player_renamed'."),
+      project: z.string().optional().describe("Absolute project root. Defaults to the server's cwd."),
+      path_prefix: z.string().optional().describe("Restrict to paths starting with this prefix, e.g. 'server/core'."),
+      lang: z.string().optional().describe("Restrict to a language, e.g. 'javascript'."),
+      limit: z.number().int().min(1).max(2000).optional().describe("Max reference lines to print (default 200). Counts are always exact."),
+    },
+  },
+  async ({ symbol, project, path_prefix, lang, limit }) => {
+    try {
+      const proj = resolveProject(project);
+      const total = await countRows("chunks", `project = ${sqlStr(proj)}`);
+      if (total === 0) return textResult(`No index for ${proj}. Run scratchbook_index with path="${proj}" first.`);
+      const sym = String(symbol || "").trim();
+      if (!sym) return errResult("symbol must be non-empty");
+      const { defs, refs } = await findRefs(proj, sym, { pathPrefix: path_prefix || null, lang: lang || null });
+      if (!defs.length && !refs.length) return textResult(`No occurrences of \`${sym}\` in ${proj}.`);
+
+      const nFiles = new Set([...defs, ...refs].map((h) => h.path)).size;
+      const out = [`\`${sym}\` in ${proj} — ${defs.length} definition${defs.length === 1 ? "" : "s"}, ${refs.length} references, ${nFiles} files`];
+      const fmtLine = (h) => `  ${h.line}\t${visibleCtrl(clip(h.text, 170))}`;
+      if (defs.length) {
+        out.push("", "── definitions ──");
+        for (const h of defs.slice(0, 40)) out.push(`${h.path}:${h.line}  ${visibleCtrl(clip(h.text, 170))}`);
+        if (defs.length > 40) out.push(`… +${defs.length - 40} more definitions`);
+      }
+      if (refs.length) {
+        const cap = limit || 200;
+        out.push("", "── references ──");
+        let printed = 0;
+        let curPath = null;
+        for (const h of refs) {
+          if (printed >= cap) break;
+          if (h.path !== curPath) {
+            curPath = h.path;
+            const n = refs.filter((r) => r.path === h.path).length;
+            // enclosing-symbol label is approximate (see chunk.mjs) — hint only
+            const sym0 = h.symbol ? `  ~${h.symbol}` : "";
+            out.push(`${h.path} (${n})${sym0}`);
+          }
+          out.push(fmtLine(h));
+          printed++;
+        }
+        if (refs.length > printed) out.push(`… +${refs.length - printed} more (raise limit or narrow path_prefix)`);
+      }
+      return textResult(out.join("\n"));
+    } catch (e) {
+      return errResult(`refs failed: ${e.message || e}`);
+    }
+  },
+);
+
+server.registerTool(
+  "scratchbook_events",
+  {
+    title: "Event cross-reference",
+    description:
+      "Cross-reference string EVENT NAMES across a codebase: scans indexed code for .emit/.on/.once and " +
+      "wrapper methods (broadcastAll, sendToPlayer, … — extend via `methods`) and builds an 'event → send " +
+      "sites / listen sites' table with file:line for each side. These string edges are the architecture a " +
+      "syntactic call graph can't see (socket.io protocols, event buses). Flags one-sided events — sent but " +
+      "never listened for, or vice versa — which are dead code or a missing handler. Literal names only.",
+    inputSchema: {
+      project: z.string().optional().describe("Absolute project root. Defaults to the server's cwd."),
+      event: z.string().optional().describe("Only events whose name contains this substring; also lifts the per-side location cap."),
+      path_prefix: z.string().optional().describe("Restrict to paths starting with this prefix."),
+      methods: z.string().optional().describe("Extra comma-separated method specs 'name[:argIndex][:send|listen]', e.g. 'publish, subscribe:0:listen'."),
+      limit: z.number().int().min(1).max(500).optional().describe("Max events to print (default 120)."),
+    },
+  },
+  async ({ project, event, path_prefix, methods, limit }) => {
+    try {
+      const proj = resolveProject(project);
+      const total = await countRows("chunks", `project = ${sqlStr(proj)}`);
+      if (total === 0) return textResult(`No index for ${proj}. Run scratchbook_index with path="${proj}" first.`);
+      const extraMethods = (methods || "").split(",").map((s) => s.trim()).filter(Boolean);
+      const { events } = await findEvents(proj, { pathPrefix: path_prefix || null, extraMethods, eventFilter: event || null });
+      if (!events.size) return textResult(`No string events found in ${proj}${event ? ` matching '${event}'` : ""}.`);
+
+      const names = [...events.keys()].sort();
+      const oneSided = names.filter((n) => !events.get(n).send.length || !events.get(n).listen.length);
+      const out = [
+        `${events.size} events in ${proj}${event ? ` matching '${event}'` : ""} — ${oneSided.length} one-sided ⚠`,
+      ];
+      const perSide = event ? 1000 : 6;
+      const cap = limit || 120;
+      const side = (label, sites) => {
+        if (!sites.length) return [`  ${label}: (none) ⚠`];
+        const rows = sites.slice(0, perSide).map((s) => `  ${label}: ${s.path}:${s.line}  .${s.method}`);
+        if (sites.length > perSide) rows.push(`  ${label}: … +${sites.length - perSide} more`);
+        return rows;
+      };
+      for (const n of names.slice(0, cap)) {
+        const e = events.get(n);
+        out.push("", `${n}  — send×${e.send.length} listen×${e.listen.length}${!e.send.length || !e.listen.length ? "  ⚠ one-sided" : ""}`);
+        out.push(...side("send", e.send));
+        out.push(...side("listen", e.listen));
+      }
+      if (names.length > cap) out.push("", `… +${names.length - cap} more events (raise limit or filter with event=)`);
+      return textResult(out.join("\n"));
+    } catch (e) {
+      return errResult(`events failed: ${e.message || e}`);
     }
   },
 );
