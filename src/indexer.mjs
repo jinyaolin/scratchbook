@@ -204,7 +204,7 @@ export async function forgetProject(root) {
   const pred = `project = ${sqlStr(project)}`;
   await deleteWhere("chunks", pred);
   await deleteWhere("files", pred);
-  await optimizeTable("chunks").catch(() => {});
-  await optimizeTable("files").catch(() => {});
+  await optimizeTable("chunks", { minIntervalMs: 0 }).catch(() => {});
+  await optimizeTable("files", { minIntervalMs: 0 }).catch(() => {});
   return { project };
 }

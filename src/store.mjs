@@ -6,6 +6,8 @@
 // fixed-size-vector columns behave predictably.
 import * as lancedb from "@lancedb/lancedb";
 import * as arrow from "apache-arrow";
+import fs from "node:fs";
+import path from "node:path";
 import { CONFIG } from "./config.mjs";
 
 const DIM = CONFIG.embedDim;
@@ -52,6 +54,28 @@ async function table(name) {
   return _tables[name];
 }
 
+// ── 多寫者自保 ─────────────────────────────────────────────────
+// 寫這個 db 的進程不只一個:MCP server(長駐)與 CLI(Stop hook,每次 turn 都跑)。
+// 外部進程 compact(optimize)後,本進程快取的 manifest 會指向已刪除的 fragment,
+// 任何讀寫都炸 LanceError(Not found: *.lance)。修法:失敗時清快取重連
+// (拿到最新 manifest)重試一次 — server 不再需要重啟才能自愈。
+function resetCache() {
+  _db = null;
+  for (const k of Object.keys(_tables)) delete _tables[k];
+}
+
+const looksLikeLanceTear = (e) => /LanceError|Not found:|\.lance/i.test(String(e?.message || e));
+
+async function withRetry(fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (!looksLikeLanceTear(e)) throw e;
+    resetCache();
+    return await fn();
+  }
+}
+
 // SQL string literal escaping for filter predicates.
 export function sqlStr(s) {
   return "'" + String(s).replace(/'/g, "''") + "'";
@@ -59,25 +83,31 @@ export function sqlStr(s) {
 
 export async function addRows(name, rows) {
   if (!rows.length) return;
-  const t = await table(name);
-  await t.add(rows);
+  await withRetry(async () => {
+    const t = await table(name);
+    await t.add(rows);
+  });
 }
 
 export async function deleteWhere(name, predicate) {
-  const t = await table(name);
-  await t.delete(predicate);
+  await withRetry(async () => {
+    const t = await table(name);
+    await t.delete(predicate);
+  });
 }
 
 // Vector search returning plain rows (vector column excluded), with score = 1 - cosine_distance.
 export async function vectorSearch(name, queryVec, { k = 8, filter = null, columns = null } = {}) {
-  const t = await table(name);
-  let q = t.search(queryVec).distanceType("cosine").limit(k);
-  if (filter) q = q.where(filter);
-  if (columns) q = q.select(columns);
-  const rows = await q.toArray();
-  return rows.map((r) => {
-    const { _distance, vector, ...rest } = r;
-    return { ...rest, score: typeof _distance === "number" ? 1 - _distance : null };
+  return withRetry(async () => {
+    const t = await table(name);
+    let q = t.search(queryVec).distanceType("cosine").limit(k);
+    if (filter) q = q.where(filter);
+    if (columns) q = q.select(columns);
+    const rows = await q.toArray();
+    return rows.map((r) => {
+      const { _distance, vector, ...rest } = r;
+      return { ...rest, score: typeof _distance === "number" ? 1 - _distance : null };
+    });
   });
 }
 
@@ -99,24 +129,28 @@ async function hasFtsIndex(t, column) {
 // Create the FTS index if missing (cheap after the first build). Called lazily at
 // search time so projects indexed before this feature still get a lexical arm.
 export async function ensureFtsIndex(name, column) {
-  const t = await table(name);
-  if (await hasFtsIndex(t, column)) return;
-  try {
-    await t.createIndex(column, { config: lancedb.Index.fts() });
-  } catch {
-    // FTS unavailable → hybridSearch degrades to vector-only.
-  }
+  await withRetry(async () => {
+    const t = await table(name);
+    if (await hasFtsIndex(t, column)) return;
+    try {
+      await t.createIndex(column, { config: lancedb.Index.fts() });
+    } catch {
+      // FTS unavailable → hybridSearch degrades to vector-only.
+    }
+  });
 }
 
 // Rebuild the FTS index so it reflects freshly (re)indexed rows — a plain FTS
 // index does not auto-absorb later inserts. Called at the end of indexProject.
 export async function rebuildFtsIndex(name, column) {
-  const t = await table(name);
-  try {
-    await t.createIndex(column, { config: lancedb.Index.fts(), replace: true });
-  } catch {
-    // best-effort; search still works via the vector arm.
-  }
+  await withRetry(async () => {
+    const t = await table(name);
+    try {
+      await t.createIndex(column, { config: lancedb.Index.fts(), replace: true });
+    } catch {
+      // best-effort; search still works via the vector arm.
+    }
+  });
 }
 
 // Lexical BM25 search over `textColumn`. Returns rows (vector stripped) with
@@ -125,22 +159,24 @@ export async function rebuildFtsIndex(name, column) {
 export async function ftsSearch(name, queryText, { k = 8, filter = null, columns = null, textColumn = "content" } = {}) {
   const q = String(queryText || "").replace(/[^\p{L}\p{N}_\s]/gu, " ").replace(/\s+/g, " ").trim();
   if (!q) return [];
-  const t = await table(name);
   await ensureFtsIndex(name, textColumn);
   const cols = columns ? [...new Set(["id", ...columns])] : null;
-  try {
-    let query = t.query().nearestToText(q, [textColumn]);
-    if (filter) query = query.where(filter);
-    if (cols) query = query.select(cols);
-    query = query.limit(k);
-    const rows = await query.toArray();
-    return rows.map((r) => {
-      const { _score, vector, ...rest } = r;
-      return { ...rest, score: typeof _score === "number" ? _score : null };
-    });
-  } catch {
-    return [];
-  }
+  return withRetry(async () => {
+    const t = await table(name);
+    try {
+      let query = t.query().nearestToText(q, [textColumn]);
+      if (filter) query = query.where(filter);
+      if (cols) query = query.select(cols);
+      query = query.limit(k);
+      const rows = await query.toArray();
+      return rows.map((r) => {
+        const { _score, vector, ...rest } = r;
+        return { ...rest, score: typeof _score === "number" ? _score : null };
+      });
+    } catch {
+      return [];
+    }
+  });
 }
 
 // Hybrid: run the semantic + lexical arms and fuse by Reciprocal Rank Fusion.
@@ -173,21 +209,25 @@ export async function hybridSearch(name, { queryVec, queryText, k = 8, filter = 
 
 // Non-vector query (structural browse), ordered client-side.
 export async function queryRows(name, { filter = null, columns = null, limit = 1000 } = {}) {
-  const t = await table(name);
-  let q = t.query();
-  if (filter) q = q.where(filter);
-  if (columns) q = q.select(columns);
-  q = q.limit(limit);
-  const rows = await q.toArray();
-  return rows.map((r) => {
-    const { vector, ...rest } = r;
-    return rest;
+  return withRetry(async () => {
+    const t = await table(name);
+    let q = t.query();
+    if (filter) q = q.where(filter);
+    if (columns) q = q.select(columns);
+    q = q.limit(limit);
+    const rows = await q.toArray();
+    return rows.map((r) => {
+      const { vector, ...rest } = r;
+      return rest;
+    });
   });
 }
 
 export async function countRows(name, filter = null) {
-  const t = await table(name);
-  return filter ? await t.countRows(filter) : await t.countRows();
+  return withRetry(async () => {
+    const t = await table(name);
+    return filter ? await t.countRows(filter) : await t.countRows();
+  });
 }
 
 // Compact fragments and prune old manifest versions to keep the store lean.
@@ -196,9 +236,25 @@ export async function countRows(name, filter = null) {
 // after this instant) and the always-retained latest manifest survive. A
 // margin of -1s would strand fragments from the final flush, leaving the store
 // ~2x larger, so prune right up to "now".
-export async function optimizeTable(name) {
-  const t = await table(name);
-  await t.optimize({ cleanupOlderThan: new Date() });
+//
+// 節流:compact 會讓其他進程快取的 manifest 失效,而且本身很貴。
+// 用 dbPath 下的戳記檔限制每張表每 10 分鐘最多 compact 一次(跨進程有效);
+// forgetProject 等需要立即清理的呼叫傳 minIntervalMs: 0。
+const stampsFile = () => path.join(CONFIG.dbPath, ".optimize-stamps.json");
+function readStamps() {
+  try { return JSON.parse(fs.readFileSync(stampsFile(), "utf8")); } catch { return {}; }
+}
+
+export async function optimizeTable(name, { minIntervalMs = 10 * 60 * 1000 } = {}) {
+  const stamps = readStamps();
+  if (minIntervalMs > 0 && Date.now() - (stamps[name] || 0) < minIntervalMs) return false;
+  await withRetry(async () => {
+    const t = await table(name);
+    await t.optimize({ cleanupOlderThan: new Date() });
+  });
+  fs.mkdirSync(CONFIG.dbPath, { recursive: true });
+  fs.writeFileSync(stampsFile(), JSON.stringify({ ...stamps, [name]: Date.now() }));
+  return true;
 }
 
 // Distinct project roots seen across chunks + journal, with counts.
