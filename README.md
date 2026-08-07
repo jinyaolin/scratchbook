@@ -38,6 +38,18 @@ grep/Read —— 不是取代它們。
   `lex` / `lex+sem`.
   語意(向量)搜尋與詞彙 BM25 以 RRF 融合:兼得「概念召回」與「精確識別字」。每筆
   結果標記由哪一臂命中(`sem` / `lex` / `lex+sem`)。
+- **Exact cross-reference / 精確交叉引用** — `scratchbook_refs` enumerates **every**
+  definition and reference of an identifier: grep-shaped (LIKE prefilter + line-level
+  regex), deliberately *not* BM25 — an FTS tokenizer splits `snake_case` into an
+  OR-flood and top-k truncation silently drops sites. `scratchbook_events`
+  cross-references string **event names** (`.emit`/`.on` + wrapper methods) into an
+  *event → send sites / listen sites* table and flags one-sided events — the string
+  edges a syntactic call graph can't see.
+  `scratchbook_refs` 窮舉一個識別字的**所有**定義與引用:grep 形而非排序形(LIKE
+  預過濾 + 行級 regex),刻意不走 BM25 —— FTS tokenizer 會把 `snake_case` 切成 OR
+  洪水,top-k 截斷即靜默漏報。`scratchbook_events` 交叉比對字串**事件名**
+  (`.emit`/`.on` 與包裝方法),產出「事件 → 發送端/監聽端站點」對照表並標記單邊
+  事件 —— 這些字串邊是語法呼叫圖看不見的架構。
 - **Structural outline / 結構大綱** — each file's imports + top-level symbols with
   line numbers, to grasp organisation fast.
   每個檔案的 imports + 頂層符號 + 行號,快速掌握專案組織。
@@ -59,15 +71,15 @@ grep/Read —— 不是取代它們。
 ## Architecture / 架構
 
 ```
-AI agent ──stdio (JSON-RPC)──▶ src/server.mjs  (MCP, 9 tools)
+AI agent ──stdio (JSON-RPC)──▶ src/server.mjs  (MCP, 11 tools)
                                      │
-     ┌───────────────┬──────────────┼──────────────┬───────────────┐
-     ▼               ▼              ▼              ▼               ▼
- indexer.mjs      store.mjs      embed.mjs      gaze.mjs        walk.mjs
- walk→chunk       LanceDB        Ollama-style   clean `claude   git ls-files /
- →embed→upsert    3 tables +     /api/embed     -p` flow        gitignore-aware
- (incremental)    FTS (BM25)     (bge-m3, 1024) session         chunk.mjs
-                  ~/.scratchbook                                (symbol-aware)
+     ┌───────────────┬──────────────┼──────────────┬───────────────┬──────────────┐
+     ▼               ▼              ▼              ▼               ▼              ▼
+ indexer.mjs      store.mjs      embed.mjs      gaze.mjs        walk.mjs      refs.mjs
+ walk→chunk       LanceDB        Ollama-style   clean `claude   git ls-files / exact xref:
+ →embed→upsert    3 tables +     /api/embed     -p` flow        gitignore-aware LIKE + line
+ (incremental)    FTS (BM25)     (bge-m3, 1024) session         chunk.mjs      regex; event
+                  ~/.scratchbook                                (symbol-aware)  send/listen
 ```
 
 - **Runtime / 執行環境**: Node ESM, no build step (`node src/server.mjs`).
@@ -128,6 +140,8 @@ Remove with `claude mcp remove scratchbook -s user`.
 |---|---|
 | `scratchbook_index` | Index/refresh a codebase (incremental). Run once per project, again after big edits. / 索引/刷新一個 codebase(增量)。 |
 | `scratchbook_search` | Hybrid (semantic + BM25) code search → `file:line`, symbol, snippet, `via`. / 混合檢索。 |
+| `scratchbook_refs` | Exact, exhaustive who-uses-X: every definition + reference line of one identifier (case-sensitive). / 精確窮舉某識別字的所有定義與引用行。 |
+| `scratchbook_events` | String event-name cross-reference: event → send / listen sites, one-sided events flagged ⚠. / 字串事件名交叉引用表,單邊事件標 ⚠。 |
 | `scratchbook_outline` | Structural map: each file's imports + top-level symbols with line numbers. / 結構大綱。 |
 | `scratchbook_journal` | Write a dated work-note (decisions, findings, suspected bugs). / 寫工作日記。 |
 | `scratchbook_recall` | Hybrid search over past notes, with note age shown. / 回想筆記(顯示年齡)。 |
