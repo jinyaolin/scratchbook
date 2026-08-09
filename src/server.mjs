@@ -17,8 +17,8 @@ import { z } from "zod";
 import crypto from "node:crypto";
 
 import { CONFIG, canonicalProject } from "./config.mjs";
-import { indexProject, forgetProject } from "./indexer.mjs";
-import { embedOne, embedHealth } from "./embed.mjs";
+import { indexProject, forgetProject, isLexicalProject } from "./indexer.mjs";
+import { embedOne, embedHealth, embedAvailability } from "./embed.mjs";
 import {
   vectorSearch,
   hybridSearch,
@@ -81,6 +81,26 @@ function ageHint(ts) {
   }
 }
 
+// Semantic arm is optional: return a query vector when the embedder is up and
+// the project's index actually has real vectors; otherwise null + a note, and
+// hybridSearch degrades to its lexical (BM25) arm alone.
+async function semanticArm(text, proj = null) {
+  if (proj && proj !== "global" && isLexicalProject(proj)) {
+    return { qv: null, note: "lexical-only index (indexed without an embedder) — run scratchbook_index to upgrade to semantic search" };
+  }
+  const h = await embedAvailability();
+  if (!h.ok) return { qv: null, note: `lexical-only (BM25) — ${h.hint || h.error}` };
+  return { qv: await embedOne(text), note: null };
+}
+
+// Journal rows need a vector column; when the embedder is down store zeros —
+// the note still surfaces via BM25, it just won't rank semantically.
+async function embedOrZero(text) {
+  const h = await embedAvailability();
+  if (!h.ok) return { vec: new Array(CONFIG.embedDim).fill(0), lexical: true };
+  return { vec: await embedOne(text), lexical: false };
+}
+
 // ---------------------------------------------------------------------------
 
 const server = new McpServer({ name: "scratchbook", version: "0.1.0" });
@@ -105,8 +125,14 @@ server.registerTool(
       const lines = [
         `Indexed ${s.project}`,
         `  scanned=${s.filesScanned} indexed=${s.filesIndexed} unchanged=${s.filesUnchanged} touched=${s.filesTouched} deleted=${s.filesDeleted}`,
-        `  chunks added=${s.chunksAdded}  elapsed=${(s.elapsedMs / 1000).toFixed(1)}s${reindex ? "  (full reindex)" : ""}`,
+        `  chunks added=${s.chunksAdded}  elapsed=${(s.elapsedMs / 1000).toFixed(1)}s${s.reindex ? "  (full reindex)" : ""}`,
       ];
+      if (s.mode === "lexical-only") {
+        lines.push(`  ⚠ lexical-only mode: ${s.embedHint || "no embedding service"}`);
+        lines.push("    (search/refs/events/outline/journal all work — BM25 instead of semantic; re-run scratchbook_index once an embedder is up to upgrade)");
+      } else if (s.upgraded) {
+        lines.push("  ⬆ upgraded: embedder is back — full reindex added real vectors, semantic search enabled");
+      }
       if (s.filesIndexed === 0 && s.chunksAdded === 0 && !reindex) {
         lines.push("  (nothing changed — index already up to date)");
       }
@@ -144,10 +170,11 @@ server.registerTool(
       const clauses = [`project = ${sqlStr(proj)}`];
       if (path_prefix) clauses.push(`path LIKE ${sqlStr(path_prefix + "%")}`);
       if (lang) clauses.push(`lang = ${sqlStr(lang)}`);
-      const qv = await embedOne(query);
       // Hybrid: semantic (embedding) + lexical (BM25) fused by RRF. Semantic finds
       // behaviour by meaning; lexical nails exact identifiers the embedding would
       // rank below near-synonyms. `via` marks which arm(s) surfaced each hit.
+      // With no embedder (or a lexical-only index) qv is null → BM25 alone.
+      const { qv, note } = await semanticArm(query, proj);
       const rows = await hybridSearch("chunks", {
         queryVec: qv,
         queryText: query,
@@ -156,8 +183,8 @@ server.registerTool(
         columns: ["path", "start_line", "end_line", "lang", "symbol", "content"],
         textColumn: "content",
       });
-      if (!rows.length) return textResult(`No matches in ${proj} for: ${query}`);
-      const out = [`${rows.length} results in ${proj} for: ${query}`, ""];
+      if (!rows.length) return textResult(`No matches in ${proj} for: ${query}${note ? `\n(${note})` : ""}`);
+      const out = [`${rows.length} results in ${proj} for: ${query}${note ? `  [${note}]` : ""}`, ""];
       rows.forEach((r, i) => {
         const sym = r.symbol ? ` ${r.symbol}` : "";
         out.push(`${i + 1}. ${r.path}:${r.start_line}-${r.end_line}  [${r.lang}]${sym}  (${r.via || "sem"})`);
@@ -357,12 +384,12 @@ server.registerTool(
     try {
       const proj = resolveProject(project);
       const ts = new Date().toISOString();
-      const vec = await embedOne(text);
+      const { vec, lexical } = await embedOrZero(text);
       await addRows("journal", [
         { id: crypto.randomUUID(), project: proj, ts, tags: tags || "", text, vector: vec },
       ]);
       await rebuildFtsIndex("journal", "text").catch(() => {}); // keep the lexical arm current
-      return textResult(`noted (${proj}) @ ${ts}${tags ? ` [${tags}]` : ""}`);
+      return textResult(`noted (${proj}) @ ${ts}${tags ? ` [${tags}]` : ""}${lexical ? "  (no embedder — recallable via keyword match only)" : ""}`);
     } catch (e) {
       return errResult(`journal failed: ${e.message || e}`);
     }
@@ -389,7 +416,7 @@ server.registerTool(
       let filter = null;
       if (sc === "project") filter = `project = ${sqlStr(resolveProject(project))}`;
       else if (sc === "global") filter = `project = ${sqlStr("global")}`;
-      const qv = await embedOne(query);
+      const { qv, note } = await semanticArm(query);
       const rows = await hybridSearch("journal", {
         queryVec: qv,
         queryText: query,
@@ -398,8 +425,8 @@ server.registerTool(
         columns: ["project", "ts", "tags", "text"],
         textColumn: "text",
       });
-      if (!rows.length) return textResult(`No notes found for: ${query}`);
-      const out = [`${rows.length} notes for: ${query}`, ""];
+      if (!rows.length) return textResult(`No notes found for: ${query}${note ? `\n(${note})` : ""}`);
+      const out = [`${rows.length} notes for: ${query}${note ? `  [${note}]` : ""}`, ""];
       for (const r of rows) {
         const age = ageHint(r.ts);
         out.push(`• ${r.ts}${age ? `  (${age})` : ""}  ${r.tags ? "[" + r.tags + "] " : ""}(${r.via || "sem"}) — ${r.project}`);
@@ -431,10 +458,15 @@ server.registerTool(
       const out = [
         `Scratchbook @ ${CONFIG.dbPath}`,
         `Embedding: ${health.ok ? `OK (${health.model}, dim=${health.dim})` : `DOWN — ${health.error}`} @ ${health.url}`,
-        "",
-        `Indexed projects (${projects.length}):`,
       ];
-      for (const p of projects) out.push(`  ${p.project}  — ${p.chunks} chunks, ${p.notes} notes`);
+      if (!health.ok) {
+        out.push(`  → running in lexical-only (BM25) mode. ${health.hint || ""}`);
+      }
+      out.push("", `Indexed projects (${projects.length}):`);
+      for (const p of projects) {
+        const lex = isLexicalProject(p.project) ? "  [lexical-only — reindex with an embedder to enable semantic search]" : "";
+        out.push(`  ${p.project}  — ${p.chunks} chunks, ${p.notes} notes${lex}`);
+      }
       if (project) {
         const proj = resolveProject(project);
         const chunks = await countRows("chunks", `project = ${sqlStr(proj)}`);
@@ -592,7 +624,7 @@ server.registerTool(
           `grounded-at: ${grounded} · ${asOf} · project ${proj}\n` +
           `⚠ Understanding as of the date above — it does NOT auto-update; verify against current code before acting.\n\n`;
         const noteText = header + synth;
-        const vec = await embedOne(noteText);
+        const { vec } = await embedOrZero(noteText);
         await addRows("journal", [
           { id: crypto.randomUUID(), project: proj, ts, tags: `gaze,${board}`, text: noteText, vector: vec },
         ]);

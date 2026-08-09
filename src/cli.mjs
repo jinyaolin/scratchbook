@@ -2,10 +2,17 @@
 // Thin CLI over the same core the MCP server uses — handy for manual indexing,
 // quick searches, and debugging. Unlike server.mjs, this one prints to stdout.
 import { canonicalProject, CONFIG } from "./config.mjs";
-import { indexProject, forgetProject } from "./indexer.mjs";
-import { embedOne, embedHealth } from "./embed.mjs";
-import { vectorSearch, queryRows, countRows, addRows, listProjects, sqlStr } from "./store.mjs";
+import { indexProject, forgetProject, isLexicalProject } from "./indexer.mjs";
+import { embedOne, embedHealth, embedAvailability } from "./embed.mjs";
+import { hybridSearch, rebuildFtsIndex, queryRows, countRows, addRows, listProjects, sqlStr } from "./store.mjs";
 import crypto from "node:crypto";
+
+// Semantic arm when possible, BM25 alone otherwise (no embedder / lexical index).
+async function queryVec(text, proj = null) {
+  if (proj && isLexicalProject(proj)) return null;
+  const h = await embedAvailability();
+  return h.ok ? await embedOne(text) : null;
+}
 
 function parseFlags(args) {
   const flags = {};
@@ -38,14 +45,18 @@ async function main() {
       const clauses = [`project = ${sqlStr(p)}`];
       if (flags.path) clauses.push(`path LIKE ${sqlStr(flags.path + "%")}`);
       if (flags.lang) clauses.push(`lang = ${sqlStr(flags.lang)}`);
-      const qv = await embedOne(query);
-      const rows = await vectorSearch("chunks", qv, {
+      const qv = await queryVec(query, p);
+      if (!qv) console.log("(lexical-only — BM25 without the semantic arm)");
+      const rows = await hybridSearch("chunks", {
+        queryVec: qv,
+        queryText: query,
         k: Number(flags.k || 8),
         filter: clauses.join(" AND "),
         columns: ["path", "start_line", "end_line", "lang", "symbol", "content"],
+        textColumn: "content",
       });
       for (const r of rows) {
-        console.log(`\n${r.path}:${r.start_line}-${r.end_line} [${r.lang}] ${r.symbol}  (${r.score.toFixed(3)})`);
+        console.log(`\n${r.path}:${r.start_line}-${r.end_line} [${r.lang}] ${r.symbol}  (${r.via || "sem"} ${r.score.toFixed(3)})`);
         if (flags.full) console.log(r.content);
       }
       break;
@@ -68,10 +79,11 @@ async function main() {
     }
     case "note": {
       const p = flags.project === "global" ? "global" : proj();
-      const vec = await embedOne(pos.join(" "));
+      const vec = (await queryVec(pos.join(" "))) || new Array(CONFIG.embedDim).fill(0);
       await addRows("journal", [
         { id: crypto.randomUUID(), project: p, ts: new Date().toISOString(), tags: flags.tags || "", text: pos.join(" "), vector: vec },
       ]);
+      await rebuildFtsIndex("journal", "text").catch(() => {}); // keep the lexical arm current
       console.log("noted.");
       break;
     }
@@ -80,9 +92,17 @@ async function main() {
       let filter = null;
       if (scope === "project") filter = `project = ${sqlStr(proj())}`;
       else if (scope === "global") filter = `project = ${sqlStr("global")}`;
-      const qv = await embedOne(pos.join(" "));
-      const rows = await vectorSearch("journal", qv, { k: Number(flags.k || 6), filter, columns: ["project", "ts", "tags", "text"] });
-      for (const r of rows) console.log(`\n[${r.ts}] ${r.tags} (${r.score.toFixed(3)}) ${r.project}\n${r.text}`);
+      const q = pos.join(" ");
+      const qv = await queryVec(q);
+      const rows = await hybridSearch("journal", {
+        queryVec: qv,
+        queryText: q,
+        k: Number(flags.k || 6),
+        filter,
+        columns: ["project", "ts", "tags", "text"],
+        textColumn: "text",
+      });
+      for (const r of rows) console.log(`\n[${r.ts}] ${r.tags} (${r.via || "sem"} ${r.score.toFixed(3)}) ${r.project}\n${r.text}`);
       break;
     }
     case "forget": {

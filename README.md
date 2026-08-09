@@ -38,6 +38,11 @@ grep/Read —— 不是取代它們。
   `lex` / `lex+sem`.
   語意(向量)搜尋與詞彙 BM25 以 RRF 融合:兼得「概念召回」與「精確識別字」。每筆
   結果標記由哪一臂命中(`sem` / `lex` / `lex+sem`)。
+- **Zero-dependency fallback / 零依賴降級** — no embedding service? Everything
+  still works in **lexical-only mode** (BM25 + refs/events/outline/journal); the
+  first index run after an embedder appears **auto-upgrades** to hybrid.
+  沒有 embedding 服務也能用:自動進入 **lexical-only 模式**(BM25 + 交叉引用/outline/
+  日誌照常),之後偵測到端點會**自動全量升級**成混合檢索。
 - **Exact cross-reference / 精確交叉引用** — `scratchbook_refs` enumerates **every**
   definition and reference of an identifier: grep-shaped (LIKE prefilter + line-level
   regex), deliberately *not* BM25 — an FTS tokenizer splits `snake_case` into an
@@ -97,38 +102,56 @@ AI agent ──stdio (JSON-RPC)──▶ src/server.mjs  (MCP, 11 tools)
 
 ## Requirements / 需求
 
-- **Node ≥ 20**
-- An **Ollama-style embedding endpoint** serving a model. The default targets a
-  local Ollama with `bge-m3` (1024-dim):
-  一個 **Ollama 風格的 embedding 端點**。預設指向本機 Ollama 的 `bge-m3`(1024 維):
+- **Node ≥ 20** — that's all. Everything else is optional.
+  只需要 **Node ≥ 20**,其他都是可選的。
 
-  ```bash
-  # https://ollama.com
-  ollama pull bge-m3
-  # Ollama then serves the embedding API at http://localhost:11434/api/embed
-  ```
+## Quick start / 一鍵安裝
 
-  Point `SCRATCHBOOK_EMBED_URL` / `_MODEL` / `_DIM` at any other endpoint/model.
-  要用別的端點或模型,設 `SCRATCHBOOK_EMBED_URL` / `_MODEL` / `_DIM` 即可。
+One command — no clone, no embedding service, works immediately:
+一行指令 —— 不用 clone、不用 embedding 服務,立刻可用:
 
-## Install / 安裝
+```bash
+claude mcp add scratchbook --scope user -- npx -y github:jinyaolin/scratchbook
+```
+
+Out of the box scratchbook runs in **lexical-only mode**: full-text (BM25)
+search, exact cross-reference (`refs` / `events`), outline, and the journal all
+work with zero external services. Semantic search switches on automatically once
+an embedder is reachable (next section).
+開箱即是 **lexical-only 模式**:BM25 全文檢索、精確交叉引用(`refs` / `events`)、
+outline、日誌全部可用,零外部服務。偵測到 embedding 端點後,語意搜尋自動開啟(見下節)。
+
+Remove with `claude mcp remove scratchbook -s user`.
+
+### Optional: semantic search / 可選:語意搜尋
+
+Point scratchbook at any Ollama-style embedding endpoint — default is a local
+Ollama with `bge-m3` (1024-dim):
+給 scratchbook 一個 Ollama 風格的 embedding 端點即可 —— 預設是本機 Ollama 的
+`bge-m3`(1024 維):
+
+```bash
+# https://ollama.com
+ollama pull bge-m3
+# Ollama serves the embedding API at http://localhost:11434/api/embed
+```
+
+The next `scratchbook_index` detects the embedder and **auto-upgrades** the
+project (full re-embed); hybrid semantic+BM25 search takes over from there.
+Use `SCRATCHBOOK_EMBED_URL` / `_MODEL` / `_DIM` for a remote box or another model.
+下一次 `scratchbook_index` 偵測到端點就會**自動升級**(全量重嵌入),之後就是語意+BM25
+混合搜尋。遠端機器或其他模型用 `SCRATCHBOOK_EMBED_URL` / `_MODEL` / `_DIM` 指定。
+
+### Install from a clone / 從 clone 安裝
 
 ```bash
 git clone https://github.com/jinyaolin/scratchbook.git
 cd scratchbook
 npm install
-```
 
-Register with Claude Code (user scope → available in every project):
-向 Claude Code 註冊(user scope → 每個專案都可用):
-
-```bash
 claude mcp add scratchbook --scope user \
-  -e SCRATCHBOOK_DB="$HOME/.scratchbook/lancedb" \
   -- node /absolute/path/to/scratchbook/src/server.mjs
 ```
-
-Remove with `claude mcp remove scratchbook -s user`.
 
 > Any MCP client works — the server speaks stdio JSON-RPC. See your client's
 > docs for how to register a local stdio MCP server.

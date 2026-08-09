@@ -6,15 +6,36 @@
 // deletes use IN-lists — LanceDB commits a manifest per write, so per-file
 // writes would bloat the store and crawl. First index does zero deletes (no
 // prior rows), then compacts at the end to prune versions.
+import fs from "node:fs";
 import fsp from "node:fs/promises";
+import path from "node:path";
 import crypto from "node:crypto";
-import { canonicalProject } from "./config.mjs";
+import { CONFIG, canonicalProject } from "./config.mjs";
 import { walkProject } from "./walk.mjs";
 import { chunkFile, buildOutline } from "./chunk.mjs";
-import { embedTexts, embedHealth } from "./embed.mjs";
+import { embedTexts, embedAvailability } from "./embed.mjs";
 import { addRows, deleteWhere, queryRows, sqlStr, optimizeTable, rebuildFtsIndex } from "./store.mjs";
 
 const sha1 = (s) => crypto.createHash("sha1").update(s).digest("hex");
+
+// ── lexical-only bookkeeping ────────────────────────────────────────────────
+// Projects indexed while the embedder was unreachable get zero vectors — the
+// BM25 arm and every non-vector tool (refs/events/outline) work fine, but the
+// semantic arm must be skipped until a healthy index run re-embeds them. A
+// marker file in the db dir records which projects are in that state, so the
+// next run with a live embedder auto-upgrades with a full reindex.
+const lexicalMarkerFile = () => path.join(CONFIG.dbPath, ".lexical-only.json");
+function readLexicalMarker() {
+  try { return JSON.parse(fs.readFileSync(lexicalMarkerFile(), "utf8")); } catch { return {}; }
+}
+function writeLexicalMarker(marker) {
+  fs.mkdirSync(CONFIG.dbPath, { recursive: true });
+  fs.writeFileSync(lexicalMarkerFile(), JSON.stringify(marker, null, 2));
+}
+export function isLexicalProject(project) {
+  return !!readLexicalMarker()[project];
+}
+const zeroVec = () => new Array(CONFIG.embedDim).fill(0);
 
 function embedText(relPath, symbol, content) {
   const header = `// ${relPath}${symbol ? " › " + symbol : ""}\n`;
@@ -37,9 +58,15 @@ export async function indexProject(root, { reindex = false, onProgress = null } 
   const project = canonicalProject(root);
   const startedAt = Date.now();
 
-  const health = await embedHealth();
-  if (!health.ok) {
-    throw new Error(`embedding service unavailable (${health.url}): ${health.error}`);
+  // Embedder present → hybrid index; absent → lexical-only (zero vectors).
+  // If this project was previously indexed lexical-only and the embedder is
+  // back, force a full reindex so every chunk gains a real vector.
+  const health = await embedAvailability();
+  const vectorMode = health.ok;
+  let upgraded = false;
+  if (vectorMode && !reindex && isLexicalProject(project)) {
+    reindex = true;
+    upgraded = true;
   }
 
   const files = await walkProject(project);
@@ -85,6 +112,9 @@ export async function indexProject(root, { reindex = false, onProgress = null } 
     filesDeleted: deleted.length,
     chunksAdded: 0,
     reindex,
+    mode: vectorMode ? "hybrid" : "lexical-only",
+    upgraded,
+    ...(vectorMode ? {} : { embedHint: health.hint }),
   };
 
   // --- write changed files in flushes (batched adds + IN-deletes) ---
@@ -95,7 +125,7 @@ export async function indexProject(root, { reindex = false, onProgress = null } 
     if (!pending.length) return;
     const texts = [];
     for (const pf of pending) for (const c of pf.chunkMeta) texts.push(embedText(pf.f.relPath, c.symbol, c.content));
-    const vecs = await embedTexts(texts);
+    const vecs = vectorMode ? await embedTexts(texts) : texts.map(zeroVec);
     const indexedAt = new Date().toISOString();
 
     // delete prior rows only for files that previously existed
@@ -190,6 +220,16 @@ export async function indexProject(root, { reindex = false, onProgress = null } 
     await rebuildFtsIndex("chunks", "content").catch(() => {});
   }
 
+  // Record / clear the lexical-only marker only after the run succeeded.
+  const marker = readLexicalMarker();
+  if (!vectorMode && !marker[project]) {
+    marker[project] = new Date().toISOString();
+    writeLexicalMarker(marker);
+  } else if (vectorMode && marker[project]) {
+    delete marker[project];
+    writeLexicalMarker(marker);
+  }
+
   stats.elapsedMs = Date.now() - startedAt;
   return stats;
 }
@@ -201,6 +241,11 @@ function stripMeta(row) {
 
 export async function forgetProject(root) {
   const project = canonicalProject(root);
+  const marker = readLexicalMarker();
+  if (marker[project]) {
+    delete marker[project];
+    writeLexicalMarker(marker);
+  }
   const pred = `project = ${sqlStr(project)}`;
   await deleteWhere("chunks", pred);
   await deleteWhere("files", pred);
